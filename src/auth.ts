@@ -1,9 +1,39 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { addAudit, queryOne, run } from "./db";
 import { HttpError } from "./http";
 import type { Role, User } from "./types";
 import { nowIso } from "./util";
 
 const SESSION_DAYS = 7;
+
+function sessionSecret(): string {
+  return process.env.SESSION_SECRET || process.env.LLM_API_KEY || "palmcourt-os-session-signing-key-v1";
+}
+
+function signSessionToken(payload: { uid: number; email: string; exp: number }): string {
+  const data = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = createHmac("sha256", sessionSecret()).update(data).digest("base64url");
+  return `v1.${data}.${sig}`;
+}
+
+function verifySessionToken(token: string): { uid: number; email: string; exp: number } | null {
+  if (!token.startsWith("v1.")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [, data, sig] = parts;
+  const expected = createHmac("sha256", sessionSecret()).update(data).digest("base64url");
+  try {
+    const a = Buffer.from(sig, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+    if (!parsed || typeof parsed.email !== "string" || typeof parsed.exp !== "number") return null;
+    if (parsed.exp <= Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 export async function hashPassword(pw: string): Promise<string> {
   return Bun.password.hash(pw, { algorithm: "argon2id" });
@@ -33,9 +63,16 @@ export async function login(email: string, password: string): Promise<{ token: s
   if (!row) return null;
   const ok = await verifyPassword(password, row.password_hash);
   if (!ok) return null;
-  const token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
-  const expires = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
-  run("INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)", token, row.id, nowIso(), expires);
+  const expMs = Date.now() + SESSION_DAYS * 86400000;
+  const token = signSessionToken({ uid: Number(row.id), email: String(row.email), exp: expMs });
+  const expires = new Date(expMs).toISOString();
+  run(
+    "INSERT OR REPLACE INTO sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)",
+    token,
+    row.id,
+    nowIso(),
+    expires,
+  );
   addAudit(row.name, "auth.login", "user", row.id, { role: row.role });
   return { token, user: publicUser(row) };
 }
@@ -63,7 +100,13 @@ export function userFromToken(token: string | null): User | null {
     token,
     nowIso(),
   );
-  return row ? publicUser(row) : null;
+  if (row) return publicUser(row);
+
+  // Stateless fallback for multi-instance serverless deployments (e.g. Vercel)
+  const verified = verifySessionToken(token);
+  if (!verified) return null;
+  const userRow = queryOne<any>("SELECT * FROM users WHERE lower(email) = lower(?) AND active = 1", verified.email);
+  return userRow ? publicUser(userRow) : null;
 }
 
 export function requireRole(user: User | null, roles: Role[]): User {

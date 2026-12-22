@@ -37,10 +37,10 @@ const CALL_PHRASES = [
 ];
 
 const VOICE_OPTIONS = [
-  { id: "ava", label: "Ava (Natural)" },
-  { id: "ezinne", label: "Ezinne (Nigerian)" },
-  { id: "andrew", label: "Andrew (Male)" },
-  { id: "sonia", label: "Sonia (British)" },
+  { id: "ng", label: "Nigerian English", lang: "en-NG" },
+  { id: "us", label: "US English", lang: "en-US" },
+  { id: "gb", label: "British English", lang: "en-GB" },
+  { id: "au", label: "Australian English", lang: "en-AU" },
 ];
 
 function fmtDuration(sec: any): string {
@@ -87,7 +87,7 @@ export default function Calls() {
   const [ending, setEnding] = useState(false);
 
   // Live phone call audio & automatic mic states
-  const [voiceId, setVoiceId] = useState("ava");
+  const [voiceId, setVoiceId] = useState("ng");
   const [voiceOn, setVoiceOn] = useState(true);
   const [micMuted, setMicMuted] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -109,7 +109,7 @@ export default function Calls() {
   const sendingRef = useRef(false);
   const speakingRef = useRef(false);
   const voiceOnRef = useRef(true);
-  const voiceIdRef = useRef("ava");
+  const voiceIdRef = useRef("ng");
   const micMutedRef = useRef(false);
   const micPermissionDeniedRef = useRef(false);
 
@@ -308,7 +308,10 @@ export default function Calls() {
         } else if (code === "no-speech" || code === "aborted") {
           // Normal silence timeout — onend will silently restart listening
         } else if (code === "network") {
-          setMicError("Speech recognition needs an internet connection (or try Chrome).");
+          setMicError(
+            "Built-in browser speech recognition is blocked in this browser (common in Brave, Arc, or embedded browsers). Open palmcourt-os.vercel.app in Google Chrome or Safari for automatic live mic.",
+          );
+          stopListening();
         }
       };
 
@@ -344,7 +347,14 @@ export default function Calls() {
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(formatForFallbackSpeech(text));
-      utter.rate = 1.02;
+      const targetLang = VOICE_OPTIONS.find((v) => v.id === voiceIdRef.current)?.lang || "en-US";
+      utter.lang = targetLang;
+      const voices = window.speechSynthesis.getVoices();
+      const match =
+        voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+        voices.find((v) => /Google|Samantha|Karen|Daniel|Moira|Tessa/i.test(v.name));
+      if (match) utter.voice = match;
+      utter.rate = 1.0;
       utter.onstart = () => {
         speakingRef.current = true;
         setIsSpeaking(true);
@@ -440,11 +450,16 @@ export default function Calls() {
       stream.getTracks().forEach((t) => t.stop());
       micPermissionDeniedRef.current = false;
       return true;
-    } catch {
-      micPermissionDeniedRef.current = true;
-      setMicMuted(true);
-      setMicError("Microphone permission was denied. Allow mic access in your browser to talk automatically.");
-      return false;
+    } catch (err: any) {
+      const name = String(err?.name || "");
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        micPermissionDeniedRef.current = true;
+        setMicMuted(true);
+        setMicError("Microphone permission was denied. Allow mic access in your browser to talk automatically.");
+        return false;
+      }
+      // Other getUserMedia quirks shouldn't lock the mic muted — let SpeechRecognition still try
+      return true;
     }
   }
 
@@ -493,7 +508,13 @@ export default function Calls() {
     sendingRef.current = true;
     setSending(true);
     try {
-      const res = await post("/api/voice/simulate", { call_id: current.id, utterance: text });
+      const res = await post("/api/voice/simulate", {
+        call_id: current.id,
+        caller: current.caller,
+        utterance: text,
+        fallback_state: parseMaybe(current.state) || {},
+        fallback_transcript: parseMaybe(current.transcript) || [],
+      });
       activeRef.current = res.call;
       setActive(res.call);
       setCallerText("");

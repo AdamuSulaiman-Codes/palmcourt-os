@@ -1,15 +1,14 @@
-import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import type { Router } from "../http";
 import { bad } from "../http";
 import { actorName } from "../auth";
 import { queryAll, queryOne } from "../db";
 import { endVoiceCall, handleTwilioVoiceWebhook, handleVoiceTurn, handleVoiceWebhook, parseCallRow } from "../agent/voice";
 
-const ALLOWED_VOICES: Record<string, string> = {
-  ava: "en-US-AvaMultilingualNeural",
-  ezinne: "en-NG-EzinneNeural",
-  andrew: "en-US-AndrewMultilingualNeural",
-  sonia: "en-GB-SoniaNeural",
+const VOICE_LOCALES: Record<string, string> = {
+  ng: "en-NG",
+  us: "en-US",
+  gb: "en-GB",
+  au: "en-AU",
 };
 
 function cleanForSpeech(raw: string): string {
@@ -21,6 +20,41 @@ function cleanForSpeech(raw: string): string {
     .replace(/\s{2,}/g, " ")
     .trim()
     .slice(0, 1200);
+}
+
+function splitSpeechChunks(text: string, maxLen = 180): string[] {
+  const chunks: string[] = [];
+  let remaining = text.trim();
+  while (remaining.length > maxLen) {
+    let cut = remaining.lastIndexOf(". ", maxLen);
+    if (cut < 40) cut = remaining.lastIndexOf(", ", maxLen);
+    if (cut < 40) cut = remaining.lastIndexOf(" ", maxLen);
+    if (cut < 1) cut = maxLen;
+    else cut += 1;
+    chunks.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+async function fetchGoogleTtsMp3(text: string, tl: string): Promise<Buffer> {
+  const chunks = splitSpeechChunks(text, 180);
+  const buffers: Buffer[] = [];
+  for (const chunk of chunks) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(chunk)}`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        Referer: "https://translate.google.com/",
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`TTS upstream HTTP ${res.status}`);
+    const arr = await res.arrayBuffer();
+    buffers.push(Buffer.from(arr));
+  }
+  return Buffer.concat(buffers);
 }
 
 function parseId(raw: string | undefined): number {
@@ -43,11 +77,19 @@ export function registerCalls(router: Router) {
   });
 
   router.post("/api/voice/simulate", async (ctx) => {
-    const body = await ctx.body<{ call_id?: number | null; caller?: string | null; utterance?: string | null }>();
+    const body = await ctx.body<{
+      call_id?: number | null;
+      caller?: string | null;
+      utterance?: string | null;
+      fallback_state?: Record<string, any> | null;
+      fallback_transcript?: { role: string; text: string }[] | null;
+    }>();
     const result = await handleVoiceTurn({
       call_id: body?.call_id != null ? Number(body.call_id) : null,
       caller: body?.caller ?? null,
       utterance: body?.utterance ?? "",
+      fallback_state: body?.fallback_state ?? null,
+      fallback_transcript: body?.fallback_transcript ?? null,
     });
     return result;
   });
@@ -58,15 +100,19 @@ export function registerCalls(router: Router) {
     return { call };
   });
 
-  router.post("/api/voice/webhook", async (ctx) => {
-    const contentType = (ctx.req.headers.get("content-type") || "").toLowerCase();
-    if (contentType.includes("application/x-www-form-urlencoded")) {
-      const raw = await ctx.req.text();
-      return handleTwilioVoiceWebhook(new URLSearchParams(raw));
-    }
-    const body = await ctx.body();
-    return handleVoiceWebhook(body);
-  }, { public: true });
+  router.post(
+    "/api/voice/webhook",
+    async (ctx) => {
+      const contentType = (ctx.req.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        const raw = await ctx.req.text();
+        return handleTwilioVoiceWebhook(new URLSearchParams(raw));
+      }
+      const body = await ctx.body();
+      return handleVoiceWebhook(body);
+    },
+    { public: true },
+  );
 
   router.post("/api/voice/start", async (ctx) => {
     const body = await ctx.body<{ caller?: string | null }>();
@@ -78,25 +124,13 @@ export function registerCalls(router: Router) {
     const body = await ctx.body<{ text?: string; voice?: string }>();
     const text = cleanForSpeech(body?.text || "");
     if (!text) bad("Text is required", 400);
-    const voiceKey = String(body?.voice || "ava").toLowerCase();
-    const voiceName = ALLOWED_VOICES[voiceKey] || ALLOWED_VOICES.ava;
+    const voiceKey = String(body?.voice || "ng").toLowerCase();
+    const tl = VOICE_LOCALES[voiceKey] || VOICE_LOCALES.ng;
 
-    const tts = new MsEdgeTTS();
     try {
-      await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-      const { audioStream } = tts.toStream(text);
-      const chunks: Buffer[] = [];
-      await Promise.race([
-        (async () => {
-          for await (const chunk of audioStream) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          }
-        })(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("TTS timeout")), 10000)),
-      ]);
-      const mp3 = Buffer.concat(chunks);
+      const mp3 = await fetchGoogleTtsMp3(text, tl);
       if (!mp3.length) return new Response("Empty audio", { status: 503 });
-      return new Response(mp3, {
+      return new Response(new Uint8Array(mp3), {
         status: 200,
         headers: {
           "Content-Type": "audio/mpeg",
@@ -106,12 +140,6 @@ export function registerCalls(router: Router) {
     } catch (err) {
       console.error("[voice:tts] failed:", err instanceof Error ? err.message : String(err));
       return new Response("TTS unavailable", { status: 503 });
-    } finally {
-      try {
-        tts.close();
-      } catch {
-        // ignore close error
-      }
     }
   });
 }

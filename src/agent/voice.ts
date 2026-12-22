@@ -185,12 +185,34 @@ export async function handleVoiceTurn(input: {
   call_id?: number | null;
   caller?: string | null;
   utterance?: string | null;
+  fallback_state?: Record<string, any> | null;
+  fallback_transcript?: { role: string; text: string }[] | null;
 }): Promise<{ call: any; reply: string; done: boolean }> {
   let call: any;
   if (input.call_id != null) {
     const row = queryOne<any>("SELECT * FROM calls WHERE id = ?", Number(input.call_id));
-    if (!row) bad("Call not found", 404);
-    call = parseCallRow(row);
+    if (!row) {
+      // On serverless (e.g. Vercel /tmp), a turn can hit a fresh container — restore call seamlessly if client sent state
+      if (input.fallback_transcript || input.fallback_state) {
+        const caller = String(input.caller || "+234 800 555 0199").trim() || "+234 800 555 0199";
+        const cust = findCustomerByPhone(caller);
+        const now = nowIso();
+        const res = run(
+          `INSERT INTO calls (caller, customer_id, direction, status, transcript, state, started_at)
+           VALUES (?, ?, 'inbound', 'in_progress', ?, ?, ?)`,
+          caller,
+          cust?.id ?? null,
+          JSON.stringify(Array.isArray(input.fallback_transcript) ? input.fallback_transcript : []),
+          JSON.stringify(input.fallback_state && typeof input.fallback_state === "object" ? input.fallback_state : {}),
+          now,
+        );
+        call = parseCallRow(queryOne<any>("SELECT * FROM calls WHERE id = ?", res.lastInsertRowid));
+      } else {
+        bad("Call not found", 404);
+      }
+    } else {
+      call = parseCallRow(row);
+    }
     if (call.status !== "in_progress") {
       const last = Array.isArray(call.transcript) && call.transcript.length
         ? call.transcript[call.transcript.length - 1].text
