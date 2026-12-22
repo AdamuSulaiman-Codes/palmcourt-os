@@ -9,7 +9,7 @@ const livePing = process.argv.includes("--ping");
 console.log("\n=== Palmcourt OS — Live Testing Readiness Check ===\n");
 
 // 1. Frontend build
-const distBuilt = existsSync(resolve(ROOT, "dist/index.html")) && existsSync(resolve(ROOT, "dist/main.js"));
+const distBuilt = existsSync(resolve(ROOT, "dist/index.html")) && existsSync(resolve(ROOT, "dist/assets/client.js"));
 console.log(`[${distBuilt ? "OK" : "!!"}] Frontend build (dist/): ${distBuilt ? "built" : "not built — run bun run build"}`);
 
 // 2. Business profile

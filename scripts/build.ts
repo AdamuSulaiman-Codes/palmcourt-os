@@ -3,15 +3,16 @@ import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const dist = resolve(root, "dist");
-mkdirSync(dist, { recursive: true });
+const assets = resolve(dist, "assets");
+mkdirSync(assets, { recursive: true });
 
 const result = await Bun.build({
   entrypoints: [resolve(root, "web/main.tsx")],
-  outdir: dist,
+  outdir: assets,
   target: "browser",
   minify: false,
   sourcemap: "none",
-  naming: "[name].[ext]",
+  naming: "client.[ext]",
   define: {
     "process.env.NODE_ENV": '"production"',
   },
