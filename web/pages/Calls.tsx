@@ -1,0 +1,837 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  PhoneCall,
+  Phone,
+  PhoneOff,
+  Send,
+  Clock,
+  RefreshCw,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { get, post, fmtMoney, fmtDate, fmtTime, timeAgo, titleCase } from "../lib/api";
+import {
+  PageHead,
+  Card,
+  Button,
+  Badge,
+  StatusPill,
+  Input,
+  EmptyState,
+  Loading,
+  ErrorNote,
+  toast,
+  useAsync,
+} from "../components/ui";
+
+const CALL_PHRASES = [
+  "Hello!",
+  "Hi, I'd like to book a room for this weekend",
+  "How much is a Deluxe room?",
+  "I want to order 2 jollof rice and 1 chapman",
+  "Reserve a table for 2 tomorrow at 7pm",
+  "Thanks, that's all. Goodbye.",
+];
+
+function fmtDuration(sec: any): string {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m}m ${r}s` : `${r}s`;
+}
+
+function parseMaybe(v: any): any {
+  if (typeof v === "string") {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  return v;
+}
+
+/** Make text sound natural when spoken aloud by Web Speech Synthesis */
+function formatForSpeech(raw: string): string {
+  return String(raw || "")
+    .replace(/₦\s*([\d,]+)/g, "$1 naira")
+    .replace(/(\d+)\s*×\s*/g, "$1 ")
+    .replace(/[—–]/g, ", ")
+    .replace(/\n+/g, ". ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function pickBestVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+  const preferred = [
+    /Google US English/i,
+    /Google UK English Female/i,
+    /Samantha/i,
+    /Aria/i,
+    /Jenny/i,
+    /Karen/i,
+    /Daniel/i,
+    /Serena/i,
+  ];
+  for (const pat of preferred) {
+    const match = voices.find((v) => pat.test(v.name));
+    if (match) return match;
+  }
+  return voices.find((v) => /^en[-_]/i.test(v.lang)) || voices[0] || null;
+}
+
+function getSpeechRecognitionCtor(): any {
+  if (typeof window === "undefined") return null;
+  return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition || null;
+}
+
+export default function Calls() {
+  const calls = useAsync(() => get("/api/calls"), []);
+  const list: any[] = calls.data?.calls || [];
+
+  const [active, setActive] = useState<any>(null);
+  const [callerText, setCallerText] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [ending, setEnding] = useState(false);
+
+  // Live browser voice states
+  const [voiceOn, setVoiceOn] = useState(true);
+  const [autoListen, setAutoListen] = useState(true);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [interimText, setInterimText] = useState("");
+  const [micError, setMicError] = useState<string | null>(null);
+
+  const micSupported = Boolean(getSpeechRecognitionCtor());
+  const ttsSupported = typeof window !== "undefined" && "speechSynthesis" in window;
+
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const recRef = useRef<any>(null);
+  const activeRef = useRef<any>(null);
+  const sendingRef = useRef(false);
+  const voiceOnRef = useRef(true);
+  const autoListenRef = useRef(true);
+
+  const isLive = !!active && active.status === "in_progress";
+
+  useEffect(() => {
+    activeRef.current = active;
+  }, [active]);
+
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
+
+  useEffect(() => {
+    voiceOnRef.current = voiceOn;
+  }, [voiceOn]);
+
+  useEffect(() => {
+    autoListenRef.current = autoListen;
+  }, [autoListen]);
+
+  // Preload voices in Chrome/Safari
+  useEffect(() => {
+    if (!ttsSupported) return;
+    window.speechSynthesis.getVoices();
+    const onVoices = () => window.speechSynthesis.getVoices();
+    window.speechSynthesis.addEventListener?.("voiceschanged", onVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.("voiceschanged", onVoices);
+      stopAllAudio();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [active?.id, active?.transcript?.length, active?.status, interimText]);
+
+  function stopListening() {
+    if (recRef.current) {
+      try {
+        recRef.current.onend = null;
+        recRef.current.onresult = null;
+        recRef.current.onerror = null;
+        recRef.current.abort?.();
+        recRef.current.stop?.();
+      } catch {
+        // ignore
+      }
+      recRef.current = null;
+    }
+    setIsListening(false);
+    setInterimText("");
+  }
+
+  function stopSpeaking() {
+    if (ttsSupported) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    setIsSpeaking(false);
+  }
+
+  function stopAllAudio() {
+    stopSpeaking();
+    stopListening();
+  }
+
+  function startListening() {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setMicError("Live microphone works best in Chrome, Edge, or Safari. You can still type below.");
+      return;
+    }
+    if (!activeRef.current || activeRef.current.status !== "in_progress") return;
+    if (sendingRef.current) return;
+
+    stopSpeaking();
+    stopListening();
+    setMicError(null);
+
+    try {
+      const rec = new Ctor();
+      rec.lang = "en-US";
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      let finalTranscript = "";
+
+      rec.onstart = () => {
+        setIsListening(true);
+        setInterimText("");
+      };
+
+      rec.onresult = (event: any) => {
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0]?.transcript || "";
+          if (event.results[i].isFinal) {
+            finalTranscript += (finalTranscript ? " " : "") + piece.trim();
+          } else {
+            interim += piece;
+          }
+        }
+        setInterimText((finalTranscript + " " + interim).trim());
+      };
+
+      rec.onerror = (event: any) => {
+        const code = event?.error || "";
+        if (code === "not-allowed" || code === "service-not-allowed") {
+          setMicError("Microphone access was blocked. Allow microphone permission in your browser to talk live.");
+          setAutoListen(false);
+        } else if (code === "no-speech") {
+          // Quiet timeout — allow gentle restart if still live & hands-free
+        } else if (code !== "aborted") {
+          setMicError(`Mic error (${code}). Tap the mic to try again or type below.`);
+        }
+      };
+
+      rec.onend = () => {
+        recRef.current = null;
+        setIsListening(false);
+        const spoken = finalTranscript.trim();
+        setInterimText("");
+        if (spoken && activeRef.current?.status === "in_progress") {
+          void sendCall(spoken);
+        }
+      };
+
+      recRef.current = rec;
+      rec.start();
+    } catch {
+      setMicError("Could not start microphone. Tap the mic button to retry or type below.");
+      setIsListening(false);
+    }
+  }
+
+  function speakReply(text: string, shouldResumeMicAfter: boolean) {
+    if (!ttsSupported || !voiceOnRef.current || !text.trim()) {
+      if (shouldResumeMicAfter && autoListenRef.current && micSupported) {
+        setTimeout(() => startListening(), 250);
+      }
+      return;
+    }
+
+    stopListening();
+    stopSpeaking();
+
+    const utter = new SpeechSynthesisUtterance(formatForSpeech(text));
+    const voice = pickBestVoice();
+    if (voice) utter.voice = voice;
+    utter.rate = 1.02;
+    utter.pitch = 1.0;
+
+    utter.onstart = () => setIsSpeaking(true);
+    utter.onend = () => {
+      setIsSpeaking(false);
+      if (
+        shouldResumeMicAfter &&
+        autoListenRef.current &&
+        micSupported &&
+        activeRef.current?.status === "in_progress"
+      ) {
+        setTimeout(() => startListening(), 250);
+      }
+    };
+    utter.onerror = () => {
+      setIsSpeaking(false);
+    };
+
+    try {
+      window.speechSynthesis.speak(utter);
+    } catch {
+      setIsSpeaking(false);
+    }
+  }
+
+  async function startCall() {
+    if (starting) return;
+    stopAllAudio();
+    setMicError(null);
+    setStarting(true);
+    try {
+      const res = await post("/api/voice/start", {});
+      activeRef.current = res.call;
+      setActive(res.call);
+      setCallerText("");
+      calls.reload();
+      toast("Live call connected — speak or type to talk to the AI");
+      if (res.reply) {
+        speakReply(res.reply, true);
+      }
+    } catch (e: any) {
+      toast(e?.message || "Could not start call", "error");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function sendCall(textArg?: string) {
+    const current = activeRef.current;
+    const text = (textArg ?? callerText).trim();
+    if (!text || !current || current.status !== "in_progress" || sendingRef.current) return;
+    stopListening();
+    stopSpeaking();
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      const res = await post("/api/voice/simulate", { call_id: current.id, utterance: text });
+      activeRef.current = res.call;
+      setActive(res.call);
+      setCallerText("");
+      calls.reload();
+      const callEnded = Boolean(res.done || res.call?.status !== "in_progress");
+      if (res.reply) {
+        speakReply(res.reply, !callEnded);
+      }
+      if (callEnded) toast("Call completed");
+    } catch (e: any) {
+      toast(e?.message || "Could not send caller message", "error");
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }
+
+  async function endCall() {
+    if (!active || ending) return;
+    stopAllAudio();
+    setEnding(true);
+    try {
+      const res = await post(`/api/calls/${active.id}/end`, {});
+      activeRef.current = res.call;
+      setActive(res.call);
+      calls.reload();
+      toast("Call ended");
+    } catch (e: any) {
+      toast(e?.message || "Could not end call", "error");
+    } finally {
+      setEnding(false);
+    }
+  }
+
+  function selectCall(c: any) {
+    if (active?.id !== c.id) stopAllAudio();
+    activeRef.current = c;
+    setActive(c);
+    setCallerText("");
+    setMicError(null);
+  }
+
+  function toggleVoice() {
+    const next = !voiceOn;
+    setVoiceOn(next);
+    if (!next) stopSpeaking();
+  }
+
+  function handleMicButton() {
+    if (!isLive) return;
+    if (isListening) {
+      stopListening();
+    } else {
+      // Clicking mic while AI is speaking interrupts AI and starts listening immediately
+      startListening();
+    }
+  }
+
+  const transcript: any[] = (() => {
+    const t = parseMaybe(active?.transcript);
+    return Array.isArray(t) ? t : [];
+  })();
+  const state = parseMaybe(active?.state) || {};
+  const booking = state?.lastBooking;
+  const order = state?.lastOrder;
+  const showSummary = !!active && !isLive;
+
+  return (
+    <>
+      <PageHead
+        title="Phone agent"
+        subtitle="Click Start call to talk live with the AI voice concierge — speak into your mic and hear the AI reply out loud."
+        actions={
+          <Button variant="primary" onClick={startCall} disabled={starting}>
+            <PhoneCall size={15} /> {starting ? "Connecting…" : "Start live call"}
+          </Button>
+        }
+      />
+
+      <div className="grid grid-1-2">
+        <div className="stack">
+          <Card
+            title="Recent calls"
+            subtitle={calls.loading && calls.data ? "Refreshing…" : `${list.length} call${list.length === 1 ? "" : "s"}`}
+            noPad
+          >
+            {calls.loading && !calls.data ? (
+              <Loading label="Loading calls" />
+            ) : calls.error && !calls.data ? (
+              <div style={{ padding: 16 }} className="stack-sm">
+                <ErrorNote message={calls.error} />
+                <div>
+                  <Button size="sm" variant="secondary" onClick={calls.reload}>
+                    <RefreshCw size={13} /> Try again
+                  </Button>
+                </div>
+              </div>
+            ) : list.length === 0 ? (
+              <EmptyState
+                icon={<Phone size={18} />}
+                title="No calls yet"
+                text="Start a live call and talk to the AI phone agent using your microphone."
+                action={
+                  <Button size="sm" variant="primary" onClick={startCall} disabled={starting}>
+                    <PhoneCall size={14} /> Start live call
+                  </Button>
+                }
+              />
+            ) : (
+              <div className="convo-list" style={{ maxHeight: 420 }}>
+                {list.map((c) => {
+                  const live = c.status === "in_progress";
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className={`convo-item ${active?.id === c.id ? "active" : ""}`}
+                      onClick={() => selectCall(c)}
+                      aria-label={`Open call with ${c.caller}`}
+                    >
+                      <div
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 10,
+                          display: "grid",
+                          placeItems: "center",
+                          background: live ? "var(--brand-soft)" : "#eceae4",
+                          color: live ? "var(--brand-strong)" : "#5b6660",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Phone size={16} />
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="between" style={{ gap: 6 }}>
+                          <span className="semibold truncate" style={{ minWidth: 0 }}>
+                            {c.caller || "Unknown caller"}
+                          </span>
+                          <span className="small muted nowrap">{timeAgo(c.started_at)}</span>
+                        </div>
+                        <div className="row-wrap" style={{ gap: 6, marginTop: 4 }}>
+                          <StatusPill status={c.outcome || c.status} />
+                          <span className="small muted nowrap">{c.duration_sec ? fmtDuration(c.duration_sec) : "—"}</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+
+          <Card title="Phone webhook" subtitle="Connect a real phone number later">
+            <div className="stack-sm">
+              <div className="small muted">
+                Live browser calls work right now with zero phone API keys. When ready to connect a real phone number,
+                point Twilio Voice, Vapi, or Retell at this endpoint:
+              </div>
+              <div className="row-wrap" style={{ gap: 8 }}>
+                <span className="pill pill-gray" style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
+                  POST
+                </span>
+                <code
+                  style={{
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    fontSize: 12,
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--line)",
+                    borderRadius: 6,
+                    padding: "3px 7px",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  /api/voice/webhook
+                </code>
+              </div>
+              <div className="small muted">
+                Supports Twilio Voice TwiML speech, Vapi tool-calls, and end-of-call reports.
+              </div>
+            </div>
+          </Card>
+        </div>
+
+        <div className="stack">
+          <div
+            className="card chat-col"
+            style={{ overflow: "hidden", height: "min(620px, 76vh)", minHeight: 460 }}
+          >
+            {!active ? (
+              <div style={{ flex: 1, display: "grid", placeItems: "center" }}>
+                <EmptyState
+                  icon={<PhoneCall size={22} />}
+                  title="Ready to call the AI concierge"
+                  text="Click Start live call — the AI will answer out loud, listen to your voice, book rooms, take food orders, and answer questions in real time."
+                  action={
+                    <Button size="sm" variant="primary" onClick={startCall} disabled={starting}>
+                      <PhoneCall size={14} /> {starting ? "Connecting…" : "Start live call"}
+                    </Button>
+                  }
+                />
+              </div>
+            ) : (
+              <>
+                <div className="chat-head" style={{ flexShrink: 0 }}>
+                  <div className="row" style={{ gap: 10, minWidth: 0 }}>
+                    <div
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 10,
+                        display: "grid",
+                        placeItems: "center",
+                        background: isLive ? "var(--brand-soft)" : "#eceae4",
+                        color: isLive ? "var(--brand-strong)" : "#5b6660",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Phone size={16} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="semibold truncate">{active.caller || "Live browser call"}</div>
+                      <div className="row small muted" style={{ gap: 6, marginTop: 2 }}>
+                        {isLive ? (
+                          <>
+                            <span className="pulse-dot" />
+                            <span>
+                              {isSpeaking
+                                ? "AI is speaking…"
+                                : isListening
+                                  ? "Listening — speak now…"
+                                  : sending
+                                    ? "AI is thinking…"
+                                    : "Call connected · tap mic to speak"}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Clock size={12} />
+                            <span>
+                              {titleCase(active.outcome || active.status)} · {fmtDuration(active.duration_sec)}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    {isLive && ttsSupported && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={toggleVoice}
+                        title={voiceOn ? "Mute AI voice" : "Unmute AI voice"}
+                      >
+                        {voiceOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                        {voiceOn ? "Voice on" : "Muted"}
+                      </Button>
+                    )}
+                    <StatusPill status={active.outcome || active.status} />
+                    {isLive && (
+                      <Button size="sm" variant="danger" onClick={endCall} disabled={ending}>
+                        <PhoneOff size={14} /> {ending ? "Ending…" : "End call"}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="chat-body" ref={bodyRef} style={{ minHeight: 0 }}>
+                  {transcript.length === 0 ? (
+                    <div style={{ margin: "auto", width: "100%" }}>
+                      <EmptyState
+                        icon={<PhoneCall size={18} />}
+                        title="Call connected"
+                        text="Say hello into your microphone or type below to start the conversation."
+                      />
+                    </div>
+                  ) : (
+                    transcript.map((t: any, i: number) => {
+                      const role = String(t.role || "agent").toLowerCase();
+                      const isCaller = role === "caller" || role === "user";
+                      return (
+                        <div key={i} className={`bubble-row ${isCaller ? "out" : ""}`}>
+                          <div className={`bubble ${isCaller ? "out" : "in"}`}>
+                            <div>{t.text}</div>
+                            <div className="bubble-meta" style={{ textAlign: isCaller ? "right" : "left" }}>
+                              {isCaller ? "You (Caller)" : "AI Concierge"}
+                              {t.at ? ` · ${fmtTime(t.at)}` : ""}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  {isListening && interimText && (
+                    <div className="bubble-row out">
+                      <div className="bubble out" style={{ opacity: 0.72, fontStyle: "italic" }}>
+                        <div>{interimText}…</div>
+                        <div className="bubble-meta" style={{ textAlign: "right" }}>
+                          Listening…
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {isLive ? (
+                  <div style={{ flexShrink: 0, background: "var(--surface)" }}>
+                    {/* Live Voice Call Controls Bar */}
+                    <div
+                      className="between"
+                      style={{
+                        padding: "10px 14px",
+                        borderTop: "1px solid var(--line)",
+                        background: isListening
+                          ? "var(--brand-soft)"
+                          : isSpeaking
+                            ? "var(--surface-2)"
+                            : "var(--surface)",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div className="row" style={{ gap: 10, alignItems: "center" }}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={isListening ? "danger" : "primary"}
+                          onClick={handleMicButton}
+                          disabled={!micSupported || sending}
+                          title={
+                            isListening
+                              ? "Stop listening"
+                              : isSpeaking
+                                ? "Interrupt AI and speak"
+                                : "Tap to speak"
+                          }
+                        >
+                          {isListening ? <MicOff size={15} /> : <Mic size={15} />}
+                          {isListening ? "Stop mic" : isSpeaking ? "Interrupt & speak" : "Tap to speak"}
+                        </Button>
+                        <div className="small" style={{ color: "var(--ink-2)" }}>
+                          {isListening
+                            ? "Listening… speak naturally, pause to send"
+                            : isSpeaking
+                              ? "AI is speaking… (tap mic to interrupt)"
+                              : sending
+                                ? "Thinking…"
+                                : micSupported
+                                  ? "Ready — tap mic or type below"
+                                  : "Type below (use Chrome/Safari for live mic)"}
+                        </div>
+                      </div>
+                      {micSupported && (
+                        <label
+                          className="row small muted"
+                          style={{ gap: 6, cursor: "pointer", userSelect: "none" }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={autoListen}
+                            onChange={(e) => setAutoListen(e.target.checked)}
+                          />
+                          Hands-free auto-listen
+                        </label>
+                      )}
+                    </div>
+
+                    {micError && (
+                      <div
+                        className="small"
+                        style={{
+                          padding: "6px 14px",
+                          background: "var(--red-soft, #fef2f2)",
+                          color: "var(--red-strong, #991b1b)",
+                          borderTop: "1px solid var(--line)",
+                        }}
+                      >
+                        {micError}
+                      </div>
+                    )}
+
+                    <div
+                      className="row-wrap"
+                      style={{ padding: "8px 14px", gap: 6, borderTop: "1px solid var(--line)" }}
+                    >
+                      <span className="small muted" style={{ marginRight: 2 }}>
+                        Quick say:
+                      </span>
+                      {CALL_PHRASES.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => sendCall(p)}
+                          disabled={sending}
+                          style={{
+                            border: "1px solid var(--line-strong)",
+                            background: "var(--surface)",
+                            color: "var(--ink-2)",
+                            borderRadius: 99,
+                            padding: "4px 10px",
+                            fontSize: 12,
+                            fontWeight: 500,
+                            cursor: sending ? "not-allowed" : "pointer",
+                            lineHeight: 1.35,
+                            opacity: sending ? 0.55 : 1,
+                          }}
+                        >
+                          {p}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form
+                      className="chat-input"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        sendCall();
+                      }}
+                      style={{ borderTop: "1px solid var(--line)" }}
+                    >
+                      <Input
+                        value={callerText}
+                        onChange={(e) => setCallerText(e.target.value)}
+                        placeholder="Or type what the caller says…"
+                        aria-label="Speak or type as the caller"
+                        disabled={sending}
+                        autoComplete="off"
+                      />
+                      <Button type="submit" variant="primary" disabled={!callerText.trim() || sending}>
+                        <Send size={15} /> {sending ? "Sending…" : "Send"}
+                      </Button>
+                    </form>
+                  </div>
+                ) : (
+                  <div
+                    className="small muted"
+                    style={{
+                      padding: "12px 16px",
+                      borderTop: "1px solid var(--line)",
+                      background: "var(--surface)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    Call ended — transcript is read-only. Start a new live call to try again.
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {active && showSummary && (
+            <div className="card card-pad">
+              <div className="between" style={{ alignItems: "flex-start", gap: 10 }}>
+                <div>
+                  <div className="card-title">Call summary</div>
+                  <div className="card-sub">
+                    {fmtDate(active.started_at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} ·
+                    Duration {fmtDuration(active.duration_sec)}
+                  </div>
+                </div>
+                <StatusPill status={active.outcome || active.status} />
+              </div>
+              {active.summary ? (
+                <p style={{ margin: "10px 0 0", lineHeight: 1.55 }}>{active.summary}</p>
+              ) : (
+                <div className="small muted" style={{ marginTop: 10 }}>
+                  No summary recorded for this call.
+                </div>
+              )}
+              {(booking || order) && (
+                <div
+                  style={{
+                    marginTop: 12,
+                    background: "var(--brand-soft)",
+                    border: "1px solid #cfe5da",
+                    borderRadius: 10,
+                    padding: "10px 12px",
+                  }}
+                >
+                  {booking && (
+                    <div className="row-wrap" style={{ gap: 8 }}>
+                      <Badge tone="green">Booked</Badge>
+                      <span className="semibold">{booking.code}</span>
+                      <span className="small muted">
+                        Room {booking.room} · {booking.check_in} → {booking.check_out}
+                        {booking.total != null ? ` · ${fmtMoney(booking.total)}` : ""}
+                      </span>
+                    </div>
+                  )}
+                  {order && (
+                    <div className="row-wrap" style={{ gap: 8, marginTop: booking ? 6 : 0 }}>
+                      <Badge tone="amber">Order</Badge>
+                      <span className="semibold">{order.code}</span>
+                      <span className="small muted">{order.total != null ? fmtMoney(order.total) : ""}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
