@@ -3,7 +3,9 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { addDays, isoDate, makeCode, nightsBetween, nowIso, today } from "./util";
 
-const DEFAULT_DB = resolve(import.meta.dir, "../data/app.db");
+const DEFAULT_DB = process.env.VERCEL
+  ? "/tmp/palmcourt.db"
+  : resolve(import.meta.dir, "../data/app.db");
 const DB_PATH = process.env.DB_PATH || DEFAULT_DB;
 
 if (DB_PATH !== ":memory:") {
