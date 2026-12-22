@@ -11,7 +11,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { get, post, fmtMoney, fmtDate, fmtTime, timeAgo, titleCase } from "../lib/api";
+import { get, post, getToken, fmtMoney, fmtDate, fmtTime, timeAgo, titleCase } from "../lib/api";
 import {
   PageHead,
   Card,
@@ -19,6 +19,7 @@ import {
   Badge,
   StatusPill,
   Input,
+  Select,
   EmptyState,
   Loading,
   ErrorNote,
@@ -33,6 +34,13 @@ const CALL_PHRASES = [
   "I want to order 2 jollof rice and 1 chapman",
   "Reserve a table for 2 tomorrow at 7pm",
   "Thanks, that's all. Goodbye.",
+];
+
+const VOICE_OPTIONS = [
+  { id: "ava", label: "Ava (Natural)" },
+  { id: "ezinne", label: "Ezinne (Nigerian)" },
+  { id: "andrew", label: "Andrew (Male)" },
+  { id: "sonia", label: "Sonia (British)" },
 ];
 
 function fmtDuration(sec: any): string {
@@ -53,8 +61,7 @@ function parseMaybe(v: any): any {
   return v;
 }
 
-/** Make text sound natural when spoken aloud by Web Speech Synthesis */
-function formatForSpeech(raw: string): string {
+function formatForFallbackSpeech(raw: string): string {
   return String(raw || "")
     .replace(/₦\s*([\d,]+)/g, "$1 naira")
     .replace(/(\d+)\s*×\s*/g, "$1 ")
@@ -62,27 +69,6 @@ function formatForSpeech(raw: string): string {
     .replace(/\n+/g, ". ")
     .replace(/\s{2,}/g, " ")
     .trim();
-}
-
-function pickBestVoice(): SpeechSynthesisVoice | null {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
-  const preferred = [
-    /Google US English/i,
-    /Google UK English Female/i,
-    /Samantha/i,
-    /Aria/i,
-    /Jenny/i,
-    /Karen/i,
-    /Daniel/i,
-    /Serena/i,
-  ];
-  for (const pat of preferred) {
-    const match = voices.find((v) => pat.test(v.name));
-    if (match) return match;
-  }
-  return voices.find((v) => /^en[-_]/i.test(v.lang)) || voices[0] || null;
 }
 
 function getSpeechRecognitionCtor(): any {
@@ -100,23 +86,32 @@ export default function Calls() {
   const [sending, setSending] = useState(false);
   const [ending, setEnding] = useState(false);
 
-  // Live browser voice states
+  // Live phone call audio & automatic mic states
+  const [voiceId, setVoiceId] = useState("ava");
   const [voiceOn, setVoiceOn] = useState(true);
-  const [autoListen, setAutoListen] = useState(true);
+  const [micMuted, setMicMuted] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState("");
   const [micError, setMicError] = useState<string | null>(null);
 
   const micSupported = Boolean(getSpeechRecognitionCtor());
-  const ttsSupported = typeof window !== "undefined" && "speechSynthesis" in window;
 
   const bodyRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const recRef = useRef<any>(null);
+  const silenceTimerRef = useRef<any>(null);
+  const restartTimerRef = useRef<any>(null);
+
   const activeRef = useRef<any>(null);
   const sendingRef = useRef(false);
+  const speakingRef = useRef(false);
   const voiceOnRef = useRef(true);
-  const autoListenRef = useRef(true);
+  const voiceIdRef = useRef("ava");
+  const micMutedRef = useRef(false);
+  const micPermissionDeniedRef = useRef(false);
 
   const isLive = !!active && active.status === "in_progress";
 
@@ -133,17 +128,15 @@ export default function Calls() {
   }, [voiceOn]);
 
   useEffect(() => {
-    autoListenRef.current = autoListen;
-  }, [autoListen]);
+    voiceIdRef.current = voiceId;
+  }, [voiceId]);
 
-  // Preload voices in Chrome/Safari
   useEffect(() => {
-    if (!ttsSupported) return;
-    window.speechSynthesis.getVoices();
-    const onVoices = () => window.speechSynthesis.getVoices();
-    window.speechSynthesis.addEventListener?.("voiceschanged", onVoices);
+    micMutedRef.current = micMuted;
+  }, [micMuted]);
+
+  useEffect(() => {
     return () => {
-      window.speechSynthesis.removeEventListener?.("voiceschanged", onVoices);
       stopAllAudio();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -154,7 +147,19 @@ export default function Calls() {
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, [active?.id, active?.transcript?.length, active?.status, interimText]);
 
+  function clearTimers() {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  }
+
   function stopListening() {
+    clearTimers();
     if (recRef.current) {
       try {
         recRef.current.onend = null;
@@ -172,13 +177,36 @@ export default function Calls() {
   }
 
   function stopSpeaking() {
-    if (ttsSupported) {
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      ttsAbortRef.current = null;
+    }
+    if (audioRef.current) {
+      try {
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
       } catch {
         // ignore
       }
     }
+    speakingRef.current = false;
     setIsSpeaking(false);
   }
 
@@ -187,27 +215,58 @@ export default function Calls() {
     stopListening();
   }
 
+  function canAutoListenNow(): boolean {
+    return Boolean(
+      activeRef.current &&
+        activeRef.current.status === "in_progress" &&
+        !micMutedRef.current &&
+        !micPermissionDeniedRef.current &&
+        !speakingRef.current &&
+        !sendingRef.current &&
+        getSpeechRecognitionCtor(),
+    );
+  }
+
+  function scheduleAutoListen(delayMs = 250) {
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    restartTimerRef.current = setTimeout(() => {
+      restartTimerRef.current = null;
+      if (canAutoListenNow()) startListening();
+    }, delayMs);
+  }
+
   function startListening() {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setMicError("Live microphone works best in Chrome, Edge, or Safari. You can still type below.");
+      setMicError("Live microphone works in Chrome, Edge, or Safari. You can still type below.");
       return;
     }
-    if (!activeRef.current || activeRef.current.status !== "in_progress") return;
-    if (sendingRef.current) return;
+    if (!canAutoListenNow()) return;
 
-    stopSpeaking();
     stopListening();
     setMicError(null);
 
     try {
       const rec = new Ctor();
       rec.lang = "en-US";
-      rec.continuous = false;
+      rec.continuous = true;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
 
-      let finalTranscript = "";
+      let committed = "";
+      let latestFull = "";
+      let submitted = false;
+
+      const submitNow = () => {
+        if (submitted) return;
+        const spoken = latestFull.trim();
+        if (!spoken) return;
+        submitted = true;
+        stopListening();
+        if (activeRef.current?.status === "in_progress") {
+          void sendCall(spoken);
+        }
+      };
 
       rec.onstart = () => {
         setIsListening(true);
@@ -215,85 +274,177 @@ export default function Calls() {
       };
 
       rec.onresult = (event: any) => {
+        if (submitted) return;
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const piece = event.results[i][0]?.transcript || "";
+          const piece = (event.results[i][0]?.transcript || "").trim();
+          if (!piece) continue;
           if (event.results[i].isFinal) {
-            finalTranscript += (finalTranscript ? " " : "") + piece.trim();
+            committed = committed ? `${committed} ${piece}` : piece;
           } else {
-            interim += piece;
+            interim = interim ? `${interim} ${piece}` : piece;
           }
         }
-        setInterimText((finalTranscript + " " + interim).trim());
+        latestFull = [committed, interim].filter(Boolean).join(" ").trim();
+        setInterimText(latestFull);
+
+        // Wait ~1.1s of silence after the caller finishes speaking, then send automatically
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+        if (latestFull) {
+          silenceTimerRef.current = setTimeout(() => {
+            submitNow();
+          }, 1100);
+        }
       };
 
       rec.onerror = (event: any) => {
         const code = event?.error || "";
         if (code === "not-allowed" || code === "service-not-allowed") {
-          setMicError("Microphone access was blocked. Allow microphone permission in your browser to talk live.");
-          setAutoListen(false);
-        } else if (code === "no-speech") {
-          // Quiet timeout — allow gentle restart if still live & hands-free
-        } else if (code !== "aborted") {
-          setMicError(`Mic error (${code}). Tap the mic to try again or type below.`);
+          micPermissionDeniedRef.current = true;
+          setMicMuted(true);
+          setMicError("Microphone permission was blocked. Allow mic access in your browser address bar, then unmute.");
+        } else if (code === "audio-capture") {
+          setMicError("No microphone found. Plug in or select a microphone in your system settings.");
+        } else if (code === "no-speech" || code === "aborted") {
+          // Normal silence timeout — onend will silently restart listening
+        } else if (code === "network") {
+          setMicError("Speech recognition needs an internet connection (or try Chrome).");
         }
       };
 
       rec.onend = () => {
         recRef.current = null;
         setIsListening(false);
-        const spoken = finalTranscript.trim();
+        if (!submitted && latestFull.trim()) {
+          submitNow();
+          return;
+        }
         setInterimText("");
-        if (spoken && activeRef.current?.status === "in_progress") {
-          void sendCall(spoken);
+        // Keep the mic automatically live for the whole call!
+        if (!submitted && canAutoListenNow()) {
+          scheduleAutoListen(250);
         }
       };
 
       recRef.current = rec;
       rec.start();
     } catch {
-      setMicError("Could not start microphone. Tap the mic button to retry or type below.");
       setIsListening(false);
+      if (canAutoListenNow()) scheduleAutoListen(600);
     }
   }
 
-  function speakReply(text: string, shouldResumeMicAfter: boolean) {
-    if (!ttsSupported || !voiceOnRef.current || !text.trim()) {
-      if (shouldResumeMicAfter && autoListenRef.current && micSupported) {
-        setTimeout(() => startListening(), 250);
-      }
+  function speakFallbackBrowser(text: string, resumeMicAfter: boolean) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      speakingRef.current = false;
+      setIsSpeaking(false);
+      if (resumeMicAfter) scheduleAutoListen(200);
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(formatForFallbackSpeech(text));
+      utter.rate = 1.02;
+      utter.onstart = () => {
+        speakingRef.current = true;
+        setIsSpeaking(true);
+      };
+      utter.onend = () => {
+        speakingRef.current = false;
+        setIsSpeaking(false);
+        if (resumeMicAfter) scheduleAutoListen(200);
+      };
+      utter.onerror = () => {
+        speakingRef.current = false;
+        setIsSpeaking(false);
+        if (resumeMicAfter) scheduleAutoListen(200);
+      };
+      window.speechSynthesis.speak(utter);
+    } catch {
+      speakingRef.current = false;
+      setIsSpeaking(false);
+      if (resumeMicAfter) scheduleAutoListen(200);
+    }
+  }
+
+  async function speakReply(text: string, resumeMicAfter: boolean) {
+    if (!voiceOnRef.current || !text.trim()) {
+      if (resumeMicAfter) scheduleAutoListen(200);
       return;
     }
 
     stopListening();
     stopSpeaking();
 
-    const utter = new SpeechSynthesisUtterance(formatForSpeech(text));
-    const voice = pickBestVoice();
-    if (voice) utter.voice = voice;
-    utter.rate = 1.02;
-    utter.pitch = 1.0;
+    speakingRef.current = true;
+    setIsSpeaking(true);
 
-    utter.onstart = () => setIsSpeaking(true);
-    utter.onend = () => {
-      setIsSpeaking(false);
-      if (
-        shouldResumeMicAfter &&
-        autoListenRef.current &&
-        micSupported &&
-        activeRef.current?.status === "in_progress"
-      ) {
-        setTimeout(() => startListening(), 250);
-      }
-    };
-    utter.onerror = () => {
-      setIsSpeaking(false);
-    };
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
 
     try {
-      window.speechSynthesis.speak(utter);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const token = getToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch("/api/voice/tts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text, voice: voiceIdRef.current }),
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+
+      if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (controller.signal.aborted) return;
+
+      const url = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
+
+      if (!audioRef.current) {
+        audioRef.current = new Audio();
+      }
+      const audio = audioRef.current;
+      audio.src = url;
+      audio.onended = () => {
+        if (audioUrlRef.current === url) {
+          URL.revokeObjectURL(url);
+          audioUrlRef.current = null;
+        }
+        speakingRef.current = false;
+        setIsSpeaking(false);
+        if (resumeMicAfter) scheduleAutoListen(200);
+      };
+      audio.onerror = () => {
+        speakingRef.current = false;
+        setIsSpeaking(false);
+        if (resumeMicAfter) scheduleAutoListen(200);
+      };
+
+      await audio.play();
+    } catch (err: any) {
+      if (err?.name === "AbortError" || controller.signal.aborted) return;
+      // Seamless fallback if neural TTS is temporarily unreachable
+      speakFallbackBrowser(text, resumeMicAfter);
+    }
+  }
+
+  async function requestMicPermissionOnClick(): Promise<boolean> {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return Boolean(getSpeechRecognitionCtor());
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Release the probe stream immediately so SpeechRecognition gets exclusive mic access
+      stream.getTracks().forEach((t) => t.stop());
+      micPermissionDeniedRef.current = false;
+      return true;
     } catch {
-      setIsSpeaking(false);
+      micPermissionDeniedRef.current = true;
+      setMicMuted(true);
+      setMicError("Microphone permission was denied. Allow mic access in your browser to talk automatically.");
+      return false;
     }
   }
 
@@ -301,16 +452,30 @@ export default function Calls() {
     if (starting) return;
     stopAllAudio();
     setMicError(null);
+    setMicMuted(false);
+    micMutedRef.current = false;
     setStarting(true);
+
+    // Unlock audio element synchronously inside user click gesture (Safari/Chrome autoplay policy)
+    if (!audioRef.current) {
+      audioRef.current = new Audio();
+    }
+    // Request mic permission immediately while user gesture is active
+    if (micSupported) {
+      await requestMicPermissionOnClick();
+    }
+
     try {
       const res = await post("/api/voice/start", {});
       activeRef.current = res.call;
       setActive(res.call);
       setCallerText("");
       calls.reload();
-      toast("Live call connected — speak or type to talk to the AI");
+      toast("Live call connected — just speak naturally");
       if (res.reply) {
-        speakReply(res.reply, true);
+        void speakReply(res.reply, true);
+      } else {
+        scheduleAutoListen(200);
       }
     } catch (e: any) {
       toast(e?.message || "Could not start call", "error");
@@ -335,11 +500,14 @@ export default function Calls() {
       calls.reload();
       const callEnded = Boolean(res.done || res.call?.status !== "in_progress");
       if (res.reply) {
-        speakReply(res.reply, !callEnded);
+        void speakReply(res.reply, !callEnded);
+      } else if (!callEnded) {
+        scheduleAutoListen(200);
       }
       if (callEnded) toast("Call completed");
     } catch (e: any) {
       toast(e?.message || "Could not send caller message", "error");
+      scheduleAutoListen(400);
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -374,17 +542,36 @@ export default function Calls() {
   function toggleVoice() {
     const next = !voiceOn;
     setVoiceOn(next);
-    if (!next) stopSpeaking();
+    if (!next) {
+      stopSpeaking();
+      if (isLive) scheduleAutoListen(200);
+    }
   }
 
-  function handleMicButton() {
+  async function toggleMicMute() {
     if (!isLive) return;
-    if (isListening) {
-      stopListening();
+    if (micMuted) {
+      const ok = await requestMicPermissionOnClick();
+      if (!ok) return;
+      setMicMuted(false);
+      micMutedRef.current = false;
+      setMicError(null);
+      if (!speakingRef.current && !sendingRef.current) {
+        startListening();
+      }
     } else {
-      // Clicking mic while AI is speaking interrupts AI and starts listening immediately
-      startListening();
+      setMicMuted(true);
+      micMutedRef.current = true;
+      stopListening();
     }
+  }
+
+  function interruptAndListen() {
+    if (!isLive) return;
+    stopSpeaking();
+    setMicMuted(false);
+    micMutedRef.current = false;
+    scheduleAutoListen(80);
   }
 
   const transcript: any[] = (() => {
@@ -400,11 +587,25 @@ export default function Calls() {
     <>
       <PageHead
         title="Phone agent"
-        subtitle="Click Start call to talk live with the AI voice concierge — speak into your mic and hear the AI reply out loud."
+        subtitle="Click Start live call — the AI answers in a natural voice and automatically listens hands-free like a real phone call."
         actions={
-          <Button variant="primary" onClick={startCall} disabled={starting}>
-            <PhoneCall size={15} /> {starting ? "Connecting…" : "Start live call"}
-          </Button>
+          <div className="row" style={{ gap: 8 }}>
+            <Select
+              value={voiceId}
+              onChange={(e) => setVoiceId(e.target.value)}
+              aria-label="AI voice"
+              style={{ width: 170 }}
+            >
+              {VOICE_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  Voice: {v.label}
+                </option>
+              ))}
+            </Select>
+            <Button variant="primary" onClick={startCall} disabled={starting}>
+              <PhoneCall size={15} /> {starting ? "Connecting…" : "Start live call"}
+            </Button>
+          </div>
         }
       />
 
@@ -430,7 +631,7 @@ export default function Calls() {
               <EmptyState
                 icon={<Phone size={18} />}
                 title="No calls yet"
-                text="Start a live call and talk to the AI phone agent using your microphone."
+                text="Start a live call and talk naturally to the AI phone concierge."
                 action={
                   <Button size="sm" variant="primary" onClick={startCall} disabled={starting}>
                     <PhoneCall size={14} /> Start live call
@@ -485,8 +686,8 @@ export default function Calls() {
           <Card title="Phone webhook" subtitle="Connect a real phone number later">
             <div className="stack-sm">
               <div className="small muted">
-                Live browser calls work right now with zero phone API keys. When ready to connect a real phone number,
-                point Twilio Voice, Vapi, or Retell at this endpoint:
+                Live browser calls work right now with a natural AI voice and automatic hands-free mic. When ready to
+                connect a real phone number, point Twilio Voice, Vapi, or Retell at:
               </div>
               <div className="row-wrap" style={{ gap: 8 }}>
                 <span className="pill pill-gray" style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
@@ -506,9 +707,6 @@ export default function Calls() {
                   /api/voice/webhook
                 </code>
               </div>
-              <div className="small muted">
-                Supports Twilio Voice TwiML speech, Vapi tool-calls, and end-of-call reports.
-              </div>
             </div>
           </Card>
         </div>
@@ -523,7 +721,7 @@ export default function Calls() {
                 <EmptyState
                   icon={<PhoneCall size={22} />}
                   title="Ready to call the AI concierge"
-                  text="Click Start live call — the AI will answer out loud, listen to your voice, book rooms, take food orders, and answer questions in real time."
+                  text="Click Start live call — the AI will greet you in a natural voice and automatically listen to your microphone for a real hands-free conversation."
                   action={
                     <Button size="sm" variant="primary" onClick={startCall} disabled={starting}>
                       <PhoneCall size={14} /> {starting ? "Connecting…" : "Start live call"}
@@ -550,7 +748,7 @@ export default function Calls() {
                       <Phone size={16} />
                     </div>
                     <div style={{ minWidth: 0 }}>
-                      <div className="semibold truncate">{active.caller || "Live browser call"}</div>
+                      <div className="semibold truncate">{active.caller || "Live call"}</div>
                       <div className="row small muted" style={{ gap: 6, marginTop: 2 }}>
                         {isLive ? (
                           <>
@@ -558,11 +756,13 @@ export default function Calls() {
                             <span>
                               {isSpeaking
                                 ? "AI is speaking…"
-                                : isListening
-                                  ? "Listening — speak now…"
-                                  : sending
-                                    ? "AI is thinking…"
-                                    : "Call connected · tap mic to speak"}
+                                : sending
+                                  ? "AI is thinking…"
+                                  : isListening
+                                    ? "Listening — speak naturally…"
+                                    : micMuted
+                                      ? "Microphone muted"
+                                      : "Connected — hands-free"}
                             </span>
                           </>
                         ) : (
@@ -577,7 +777,7 @@ export default function Calls() {
                     </div>
                   </div>
                   <div className="row-wrap" style={{ gap: 6 }}>
-                    {isLive && ttsSupported && (
+                    {isLive && (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -585,7 +785,7 @@ export default function Calls() {
                         title={voiceOn ? "Mute AI voice" : "Unmute AI voice"}
                       >
                         {voiceOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
-                        {voiceOn ? "Voice on" : "Muted"}
+                        {voiceOn ? "Speaker on" : "Muted"}
                       </Button>
                     )}
                     <StatusPill status={active.outcome || active.status} />
@@ -603,7 +803,7 @@ export default function Calls() {
                       <EmptyState
                         icon={<PhoneCall size={18} />}
                         title="Call connected"
-                        text="Say hello into your microphone or type below to start the conversation."
+                        text="Just speak naturally — the AI is listening automatically."
                       />
                     </div>
                   ) : (
@@ -637,7 +837,7 @@ export default function Calls() {
 
                 {isLive ? (
                   <div style={{ flexShrink: 0, background: "var(--surface)" }}>
-                    {/* Live Voice Call Controls Bar */}
+                    {/* Automatic Hands-Free Call Bar */}
                     <div
                       className="between"
                       style={{
@@ -653,48 +853,43 @@ export default function Calls() {
                       }}
                     >
                       <div className="row" style={{ gap: 10, alignItems: "center" }}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={isListening ? "danger" : "primary"}
-                          onClick={handleMicButton}
-                          disabled={!micSupported || sending}
-                          title={
-                            isListening
-                              ? "Stop listening"
-                              : isSpeaking
-                                ? "Interrupt AI and speak"
-                                : "Tap to speak"
-                          }
-                        >
-                          {isListening ? <MicOff size={15} /> : <Mic size={15} />}
-                          {isListening ? "Stop mic" : isSpeaking ? "Interrupt & speak" : "Tap to speak"}
-                        </Button>
-                        <div className="small" style={{ color: "var(--ink-2)" }}>
-                          {isListening
-                            ? "Listening… speak naturally, pause to send"
-                            : isSpeaking
-                              ? "AI is speaking… (tap mic to interrupt)"
-                              : sending
-                                ? "Thinking…"
-                                : micSupported
-                                  ? "Ready — tap mic or type below"
-                                  : "Type below (use Chrome/Safari for live mic)"}
+                        {isListening ? (
+                          <span className="pulse-dot" />
+                        ) : (
+                          <Mic size={15} color={micMuted ? "#991b1b" : "var(--brand-strong)"} />
+                        )}
+                        <div className="small semibold" style={{ color: "var(--ink)" }}>
+                          {isSpeaking
+                            ? "AI is speaking…"
+                            : sending
+                              ? "Thinking…"
+                              : isListening
+                                ? "Mic is live — just talk naturally"
+                                : micMuted
+                                  ? "Microphone muted"
+                                  : micSupported
+                                    ? "Automatic hands-free call active"
+                                    : "Use Chrome, Edge, or Safari for live mic"}
                         </div>
                       </div>
-                      {micSupported && (
-                        <label
-                          className="row small muted"
-                          style={{ gap: 6, cursor: "pointer", userSelect: "none" }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={autoListen}
-                            onChange={(e) => setAutoListen(e.target.checked)}
-                          />
-                          Hands-free auto-listen
-                        </label>
-                      )}
+                      <div className="row" style={{ gap: 6 }}>
+                        {isSpeaking && micSupported && (
+                          <Button type="button" size="sm" variant="secondary" onClick={interruptAndListen}>
+                            <Mic size={14} /> Interrupt
+                          </Button>
+                        )}
+                        {micSupported && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={micMuted ? "primary" : "secondary"}
+                            onClick={toggleMicMute}
+                          >
+                            {micMuted ? <Mic size={14} /> : <MicOff size={14} />}
+                            {micMuted ? "Unmute mic" : "Mute mic"}
+                          </Button>
+                        )}
+                      </div>
                     </div>
 
                     {micError && (
