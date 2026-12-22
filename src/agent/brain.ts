@@ -831,7 +831,7 @@ function isHotelRequest(t: string): boolean {
 }
 
 function isFoodRequest(t: string): boolean {
-  if (/\b(menu|food|eat|eating|hungry|starving|starved|something to eat|something to drink|order food|place (?:an?|my) order|food order|drinks?|what can i eat)\b/.test(t)) {
+  if (/\b(menu|food|eat|eating|hungry|starving|starved|something to eat|something to drink|order food|place (?:an?|my) order|food order|drinks?|what can i eat|takeaway|take[\s-]?away|pickup|pick[\s-]?up|room service|to go|delivery)\b/.test(t)) {
     return true;
   }
   if (/\b(i(?:'d| would)? like to order|i want to order|can i order|order (?:some|a|an|\d))\b/.test(t)) return true;
@@ -2197,22 +2197,27 @@ export async function respond(input: BrainInput): Promise<BrainResult> {
       }
       const roomSummary = [...byType.entries()].map(([t, rate]) => `${t} ${formatMoney(rate)}/night`).join(", ");
       const menuData = getMenu();
-      const menuSummary = (Array.isArray(menuData) ? menuData : [])
+      const menuSummary = flattenMenu(menuData)
         .filter((it: any) => it.available)
-        .slice(0, 18)
+        .slice(0, 20)
         .map((it: any) => `${it.name} (${formatMoney(it.price)})`)
         .join(", ");
       liveContext =
         (roomSummary ? ` Live rooms: ${roomSummary}.` : "") +
-        (menuSummary ? ` Popular menu items: ${menuSummary}.` : "");
+        (menuSummary ? ` Live menu items: ${menuSummary}.` : "");
     } catch {
       // ignore context load error
     }
+    const voiceSttNote =
+      channel === "voice"
+        ? " Note: this is a live phone call using speech-to-text, so short or slightly garbled phrases (like 'take it' or 'I won't take' for 'takeaway') may be transcription noise — use conversation context to infer what the guest meant and guide them warmly."
+        : "";
     const systemPrompt =
       `You are the warm, natural, concise concierge for ${biz.name}, ${biz.address} (phone ${biz.phone}, WhatsApp ${biz.whatsapp}, email ${biz.email}). ` +
       `Check-in is ${biz.check_in}, check-out is ${biz.check_out}. Restaurant hours: ${biz.restaurant_hours}. Room service until ${biz.room_service_until}.` +
       liveContext +
-      " You help guests book hotel rooms, order food from the restaurant, reserve restaurant tables, and answer any questions about the property. If the guest wants to make a booking or order, ask for the next detail naturally." +
+      " You help guests book hotel rooms, order food from the restaurant (dine-in, takeaway, or room service), reserve restaurant tables, and answer any questions about the property. Remember everything already said in the conversation and move the guest forward naturally." +
+      voiceSttNote +
       langHint +
       " " +
       (channel === "voice"

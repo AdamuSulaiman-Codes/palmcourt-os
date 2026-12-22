@@ -248,7 +248,7 @@ export default function Calls() {
 
     try {
       const rec = new Ctor();
-      rec.lang = "en-US";
+      rec.lang = VOICE_OPTIONS.find((v) => v.id === voiceIdRef.current)?.lang || "en-NG";
       rec.continuous = true;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
@@ -288,12 +288,12 @@ export default function Calls() {
         latestFull = [committed, interim].filter(Boolean).join(" ").trim();
         setInterimText(latestFull);
 
-        // Wait ~1.1s of silence after the caller finishes speaking, then send automatically
+        // Wait ~1.5s of silence after the caller finishes speaking, then send automatically
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         if (latestFull) {
           silenceTimerRef.current = setTimeout(() => {
             submitNow();
-          }, 1100);
+          }, 1500);
         }
       };
 
